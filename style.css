@@ -335,6 +335,27 @@ input:focus, select:focus { outline: 2px solid #bfdbfe; border-color: var(--prim
 #carga-preview:not(:empty) { border: 1px solid var(--border); border-radius: 10px; max-height: 420px; overflow: auto; }
 .carga-pie { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
 
+/* Actividades básicas */
+.col { min-width: 0; }
+#base-lista .tabla-scroll + .tabla-scroll, #m-cuerpo .tabla-scroll + .tabla-scroll { margin-top: 18px; }
+.tabla-base th, .tabla-base td { padding: 8px; }
+.tabla-base .c { width: 48px; }
+.tabla-base th.hoy { color: var(--primary); }
+.tabla-base .no-aplica { background: #e5e7eb; border-left: 1px solid #fff; }
+.tabla-base .chk-base { width: 20px; height: 20px; cursor: pointer; accent-color: var(--ok); vertical-align: middle; }
+.tabla-base .chk-base:disabled { cursor: default; opacity: .4; }
+.tabla-base .icono-estado { margin: 0 auto; }
+.tabla-base .icono-estado.si { background: var(--ok); color: #fff; }
+.tabla-base .hecha .tit-base { color: var(--muted); text-decoration: line-through; }
+.col-hora { white-space: nowrap; font-weight: 600; font-size: 13px; }
+.tit-base { min-width: 170px; line-height: 1.4; }
+.acciones-base { white-space: nowrap; text-align: right; }
+.base-ayuda { margin-bottom: 14px; }
+.form-base { background: #f9fafb; border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+.form-base h4 { margin: 0; }
+.dias-base { display: flex; flex-wrap: wrap; gap: 14px; }
+.form-act .dias-base label { flex-direction: row; }
+
 /* Roles */
 .buscar-corto { max-width: 280px; }
 .roles-info { display: grid; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 16px; background: #f9fafb; padding: 12px; border-radius: 8px; }

@@ -108,6 +108,13 @@
           </div>
 
           <div class="card">
+            <h3>Actividades básicas</h3>
+            <div id="base-lista"></div>
+            <p id="base-vacio" class="muted vacio" hidden></p>
+            <p id="base-nota" class="muted mini" hidden>Para marcar actividades, usa la vista Día o Semana.</p>
+          </div>
+
+          <div class="card">
             <div class="lista-head">
               <h3>Mis actividades</h3>
               <button id="btn-nueva">+ Nueva actividad</button>
@@ -139,7 +146,7 @@
             </div>
 
             <ul id="lista" class="lista"></ul>
-            <p id="vacio" class="muted vacio" hidden>No hay actividades en este periodo.</p>
+            <p id="vacio" class="muted vacio" hidden>No has agregado actividades propias en este periodo.</p>
           </div>
         </section>
 
@@ -161,6 +168,7 @@
           <h4>Por tipo</h4>
           <div id="r-tipos"></div>
           <p class="nota">
+            Incluye las actividades básicas hasta el día de hoy y las que tú agregues.
             Si asignas un % a una actividad, se usa ese valor. Las actividades sin % se reparten
             por igual lo que falte para llegar a 100%. Si ninguna tiene %, todas valen lo mismo.
           </p>
@@ -174,6 +182,7 @@
         <div class="subtabs">
           <button class="subtab activo" data-sub="equipo">Desempeño del equipo</button>
           <button class="subtab" data-sub="cargar">Cargar datos</button>
+          <button class="subtab" data-sub="basicas" id="subtab-basicas" hidden>Actividades básicas</button>
           <button class="subtab" data-sub="roles" id="subtab-roles" hidden>Roles</button>
         </div>
 
@@ -203,14 +212,14 @@
                 <option value="cumpl-asc">Menor cumplimiento</option>
                 <option value="area">Área</option>
               </select>
-              <label class="check"><input type="checkbox" id="adm-solo"> Solo con actividades</label>
+              <label class="check"><input type="checkbox" id="adm-solo"> Solo con registro</label>
               <button class="btn-sec" id="adm-recargar" title="Volver a cargar datos">↻ Actualizar</button>
             </div>
           </div>
 
           <div class="kpis">
             <div class="card kpi"><small>Personas</small><span id="k-personas">0</span></div>
-            <div class="card kpi"><small>Con actividades</small><span id="k-activos">0</span></div>
+            <div class="card kpi"><small>Con registro</small><span id="k-activos">0</span></div>
             <div class="card kpi"><small>Cumplimiento promedio</small><span id="k-cumpl">—</span></div>
             <div class="card kpi"><small>5S mensual promedio</small><span id="k-5s">—</span></div>
           </div>
@@ -260,6 +269,51 @@
           </div>
         </section>
 
+        <!-- ---------- Actividades básicas (solo master) ---------- -->
+        <section id="sub-basicas" class="sub">
+          <div class="card">
+            <div class="lista-head">
+              <h3>Actividades básicas de todos los usuarios</h3>
+              <div class="form-botones">
+                <button id="btn-base-inicial" hidden>Cargar lista inicial</button>
+                <button id="btn-base-nueva">+ Nueva básica</button>
+              </div>
+            </div>
+            <p class="muted base-ayuda">Lo que cambies aquí aplica a todos desde hoy. Los días anteriores conservan lo registrado.</p>
+            <form id="form-base" class="form-act form-base" hidden>
+              <h4 id="base-form-tit" class="full"></h4>
+              <label class="full">Descripción
+                <input id="b-titulo" type="text" required maxlength="250">
+              </label>
+              <label>Tipo
+                <select id="b-tipo">
+                  <option value="diaria">Diaria</option>
+                  <option value="semanal">Semanal</option>
+                </select>
+              </label>
+              <label id="b-hora-lbl">Hora
+                <input id="b-hora" type="time">
+              </label>
+              <label id="b-metrico-lbl" hidden>Métrico
+                <input id="b-metrico" type="text" maxlength="40" list="metricos" placeholder="Ej. Seguridad">
+              </label>
+              <datalist id="metricos"><option>Personal</option><option>Seguridad</option><option>Calidad</option><option>5's</option></datalist>
+              <div class="full dias-base" id="b-dias"><label class="check"><input type="checkbox" value="1"> Lun</label><label class="check"><input type="checkbox" value="2"> Mar</label><label class="check"><input type="checkbox" value="3"> Mié</label><label class="check"><input type="checkbox" value="4"> Jue</label><label class="check"><input type="checkbox" value="5"> Vie</label><label class="check"><input type="checkbox" value="6"> Sáb</label><label class="check"><input type="checkbox" value="0"> Dom</label></div>
+              <div class="form-botones full">
+                <button type="button" class="btn-sec" id="btn-base-cancelar">Cancelar</button>
+                <button type="submit" id="btn-base-guardar">Guardar</button>
+              </div>
+            </form>
+            <div class="tabla-scroll">
+              <table class="tabla" id="tabla-base" hidden>
+                <thead><tr><th>Tipo</th><th>Hora / Métrico</th><th>Actividad</th><th>Días</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <p id="base-estado" class="muted vacio"></p>
+          </div>
+        </section>
+
         <!-- ---------- Roles (solo master) ---------- -->
         <section id="sub-roles" class="sub">
           <div class="card">
@@ -270,7 +324,7 @@
             <div class="roles-info">
               <div><span class="rol-chip usuario">Usuario</span> Registra y cumple sus propias actividades.</div>
               <div><span class="rol-chip admin">Admin</span> Además ve el desempeño del equipo y carga datos.</div>
-              <div><span class="rol-chip master">Master</span> Además asigna roles a otras personas.</div>
+              <div><span class="rol-chip master">Master</span> Además edita las actividades básicas de todos y asigna roles.</div>
             </div>
             <div class="tabla-scroll">
               <table class="tabla" id="tabla-roles">

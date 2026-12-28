@@ -4,7 +4,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import {
   getFirestore, doc, getDoc, collection, collectionGroup, query, where, limit,
-  getDocs, addDoc, updateDoc, deleteDoc, writeBatch, serverTimestamp
+  getDocs, addDoc, setDoc, updateDoc, deleteDoc, deleteField, writeBatch, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -24,13 +24,17 @@ const db = getFirestore(app);
   - usuarios/{numeroEmpleado}             → nombre, area, rol, cinturon, puntosActuales, puntosAcumulados
   - usuarios/{numeroEmpleado}/actividades → actividades del Standard Work
   - evaluaciones_5s/{num_tipo_fecha}      → numeroEmpleado, fecha (AAAA-MM-DD), tipo (semanal|mensual), porcentaje
+  - actividades_base/{id}                 → actividades básicas de TODOS los usuarios (las edita el master)
+  - registro_base/{uid_AAAA-MM-DD}        → uid, fecha, hechas { idActividadBase: hora en que se marcó }
   - ideas_ip                              → (ya existente) se cuentan las ideas del empleado
 */
 const COL = {
   usuarios: "usuarios",
   actividades: "actividades",
   evals: "evaluaciones_5s",
-  ideas: "ideas_ip"
+  ideas: "ideas_ip",
+  base: "actividades_base",
+  registroBase: "registro_base"
 };
 
 const BELTS = [
@@ -48,7 +52,11 @@ let evals5S = [];
 const estMi  = { periodo: "dia",    fecha: new Date() };
 const estAdm = { periodo: "semana", fecha: new Date() };
 let cacheUsuarios = null;   // lista de todos los usuarios (admin)
-let equipo = null;          // { acts: Map, evals: Map }
+let equipo = null;          // { acts: Map, evals: Map, regs: Map, memo }
+let basicas = [];           // actividades básicas (iguales para todos)
+let basicasError = false;
+let misRegistros = new Map(); // fecha → { idActividadBase: marca }
+let editandoBase = null;    // id de la actividad básica en edición
 let tipoCarga = "usuarios";
 let cargaFilas = [];
 
@@ -272,7 +280,7 @@ async function entrar(numero) {
     cambiarVista("mi");
     $("pantalla-login").classList.remove("activa");
     $("pantalla-app").classList.add("activa");
-    await Promise.all([cargarActividades(), cargarDesempeno()]);
+    await Promise.all([cargarActividades(), cargarMisBasicas(), cargarDesempeno()]);
   } catch (err) {
     console.error(err);
     $("login-error").textContent = "Error al conectar con la base de datos. Revisa las reglas de Firestore.";
@@ -286,6 +294,8 @@ function salir() {
   usuario = null;
   actividades = [];
   evals5S = [];
+  misRegistros = new Map();
+  cerrarFormBase();
   cacheUsuarios = null;
   equipo = null;
   borrarSesion();
@@ -303,6 +313,7 @@ function configurarPermisos() {
   $("top-rol").className = `rol-chip ${rol}`;
   $("tabs").hidden = !esAdmin();
   $("subtab-roles").hidden = !esMaster();
+  $("subtab-basicas").hidden = !esMaster();
 }
 
 function cambiarVista(v) {
@@ -470,7 +481,9 @@ const ordenar = (lista) =>
 function renderMi() {
   const r = rangoDe(estMi);
   const lista = ordenar(actividades.filter((a) => enRango(a.fecha, r)));
-  const c = cumplimiento(lista);
+  const todas = [...basePara(usuario, instanciasBase(r), misRegistros), ...lista];
+  const c = cumplimiento(todas);
+  pintarMisBasicas();
 
   $("lista").innerHTML = lista.map((a) => {
     const pctAsignado = typeof a.porcentaje === "number" ? a.porcentaje : "";
@@ -499,7 +512,7 @@ function renderMi() {
   $("anillo").style.background = `conic-gradient(${colorPct(pct)} ${pct}%, #e5e7eb 0)`;
   $("r-aviso").hidden = !c.aviso;
   $("r-aviso").textContent = c.aviso;
-  $("r-tipos").innerHTML = htmlPorTipo(lista);
+  $("r-tipos").innerHTML = htmlPorTipo(todas);
 }
 
 function htmlPorTipo(lista) {
@@ -515,14 +528,366 @@ function htmlPorTipo(lista) {
 }
 
 // =====================================================================
+//  ACTIVIDADES BÁSICAS (las mismas para todos; las administra el master)
+// =====================================================================
+/*
+  - Los días se guardan como en JavaScript: 0 = domingo, 1 = lunes ... 6 = sábado.
+  - "vigencias" guarda desde/hasta cuándo aplica y en qué días. Así, si el master cambia
+    los días o quita una actividad, el historial anterior no se altera.
+  - No se copia nada a cada usuario: solo se guarda lo que cada quien marca.
+*/
+const ORDEN_DIAS = [1, 2, 3, 4, 5, 6, 0];
+const DIAS_C = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+const LUN_VIE = [1, 2, 3, 4, 5];
+
+// Lista inicial (formato de Standard Work en papel). Solo se usa para el botón "Cargar lista inicial".
+const BASICAS_INICIALES = [
+  ["diaria", "06:00", "Arranque de turno: Revisión de incidencias de seguridad, cumplimiento de metas y pendientes de calidad (turno anterior)"],
+  ["diaria", "06:30", "Revisión de Metas: Comunicar el objetivo de producción, calidad y eficiencia para el día"],
+  ["diaria", "07:00", "Gestión de Recursos y Personal: Revisión de ausencias, asignación de refuerzos si es necesario"],
+  ["diaria", "08:00", "Ronda de Seguridad (Gemba Walk): Uso de EPP, limpieza y señalización. Identificación de riesgos inmediatos"],
+  ["diaria", "08:30", "Realizar auditoría de sellos con cada uno de los líderes a su cargo en líneas de producción"],
+  ["diaria", "09:00", "Junta QRQC LVL 2"],
+  ["diaria", "09:30", "Primer descanso (almuerzo)"],
+  ["diaria", "10:00", "Revisión Financiera y de Insumos: Control de consumo de materiales vs. producción esperada. Gestión de tiempo extra"],
+  ["diaria", "11:00", "Gemba en piso de producción para asegurar el cumplimiento del plan de producción"],
+  ["diaria", "13:30", "Segundo descanso (comida)"],
+  ["diaria", "15:00", "Cierre de Turno y Reportes: Actualización de indicadores (KPIs) de producción, calidad y seguridad"],
+  ["diaria", "15:45", "Verificar que el área esté en condiciones óptimas (5S) para el siguiente turno"],
+  ["diaria", "16:00", "Reunión con el supervisor del siguiente turno para pasar handover (entrega de turno)"],
+  ["semanal", "Personal", "Cierre de nómina", [1]],
+  ["semanal", "Seguridad", "Realizar auditoría de seguridad en sus áreas asignadas", [1, 3, 5]],
+  ["semanal", "Seguridad", "Revisión de acciones vs hallazgos de auditoría de Procesos semana previa", [2]],
+  ["semanal", "Calidad", "Revisión de acciones vs hallazgos de auditoría de Procesos semana previa", [3]],
+  ["semanal", "5's", "Revisión de acciones vs hallazgos de auditoría de Procesos semana previa", [4]]
+];
+
+const ayerISO = () => { const d = new Date(); d.setDate(d.getDate() - 1); return aISO(d); };
+const formatoHora = (h) => {
+  if (!h) return "";
+  const [hh, mm] = h.split(":").map(Number);
+  return `${hh % 12 || 12}:${String(mm).padStart(2, "0")} ${hh < 12 ? "am" : "pm"}`;
+};
+const vigenciaEn = (b, iso) => (b.vigencias || []).find((v) => v.desde <= iso && (!v.hasta || v.hasta >= iso));
+const aplicaEn = (b, iso) => !!vigenciaEn(b, iso)?.dias.includes(aFecha(iso).getDay());
+const basicasActivas = () => basicas.filter((b) => vigenciaEn(b, hoyISO()));
+
+function cerrarVigencias(vigencias, hoy) {
+  return (vigencias || [])
+    .filter((v) => v.desde < hoy)
+    .map((v) => (!v.hasta || v.hasta >= hoy ? { ...v, hasta: ayerISO() } : v));
+}
+
+function ordenarBasicas(lista) {
+  const primerDia = (b) => Math.min(...(b.vigencias?.at(-1)?.dias || []).map((d) => ORDEN_DIAS.indexOf(d)));
+  return [...lista].sort((a, b) =>
+    (a.tipo === b.tipo ? 0 : a.tipo === "diaria" ? -1 : 1) ||
+    (a.hora || "99").localeCompare(b.hora || "99") ||
+    (a.tipo === "semanal" ? primerDia(a) - primerDia(b) : 0) ||
+    (a.titulo || "").localeCompare(b.titulo || ""));
+}
+
+async function cargarBasicas() {
+  try {
+    const s = await getDocs(collection(db, COL.base));
+    basicas = ordenarBasicas(s.docs.map((d) => ({ id: d.id, ...d.data() })));
+    basicasError = false;
+  } catch (err) {
+    console.error(err);
+    basicas = [];
+    basicasError = true;
+  }
+}
+
+// Todas las fechas en que tocaba cada actividad básica dentro del rango, solo hasta hoy:
+// los días que aún no llegan no cuentan como pendientes.
+function instanciasBase(r) {
+  const hoy = hoyISO();
+  const inicios = basicas.flatMap((b) => (b.vigencias || []).map((v) => v.desde)).sort();
+  if (!inicios.length) return [];
+  const ini = r.ini && r.ini > inicios[0] ? r.ini : inicios[0];
+  const fin = r.fin && r.fin < hoy ? r.fin : hoy;
+  const out = [];
+  for (const d = aFecha(ini); aISO(d) <= fin; d.setDate(d.getDate() + 1)) {
+    const fecha = aISO(d);
+    basicas.forEach((b) => { if (aplicaEn(b, fecha)) out.push({ id: `base|${b.id}|${fecha}`, baseId: b.id, tipo: b.tipo, fecha }); });
+  }
+  return out;
+}
+
+// Instancias de una persona, con lo que ya marcó. fechaAlta evita cargarle días previos a su registro.
+const basePara = (u, instancias, registros) => instancias
+  .filter((i) => !u.fechaAlta || i.fecha >= u.fechaAlta)
+  .map((i) => ({ ...i, completada: !!registros?.get(i.fecha)?.[i.baseId] }));
+
+function leerRegistros(docs) {
+  const porUsuario = new Map();
+  docs.forEach((d) => {
+    const x = d.data();
+    if (!porUsuario.has(x.uid)) porUsuario.set(x.uid, new Map());
+    porUsuario.get(x.uid).set(x.fecha, x.hechas || {});
+  });
+  return porUsuario;
+}
+
+async function cargarMisBasicas() {
+  const uid = usuario.id;
+  const [, regs] = await Promise.all([
+    cargarBasicas(),
+    getDocs(query(collection(db, COL.registroBase), where("uid", "==", uid)))
+      .catch((err) => { console.error(err); return null; })
+  ]);
+  if (usuario?.id !== uid) return;
+  if (!regs) basicasError = true;
+  misRegistros = (regs && leerRegistros(regs.docs).get(uid)) || new Map();
+  renderMi();
+}
+
+async function marcarBase(baseId, fecha, hecha) {
+  const uid = usuario.id;
+  const poner = (valor) => {
+    const dia = { ...(misRegistros.get(fecha) || {}) };
+    if (valor) dia[baseId] = valor; else delete dia[baseId];
+    misRegistros.set(fecha, dia);
+  };
+  const previo = misRegistros.get(fecha)?.[baseId];
+  const marca = hecha ? new Date().toISOString() : null;
+  poner(marca);
+  renderMi();
+  try {
+    await setDoc(doc(db, COL.registroBase, `${uid}_${fecha}`), {
+      uid, fecha, numeroEmpleado: numDe(usuario),
+      hechas: { [baseId]: marca || deleteField() },
+      actualizadoEn: serverTimestamp()
+    }, { merge: true });
+    equipo = null;
+  } catch (err) {
+    console.error(err);
+    if (usuario?.id !== uid) return;
+    poner(previo);
+    renderMi();
+    toast("No se pudo guardar");
+  }
+}
+
+// ---------- Vista (usuario y detalle del admin) ----------
+const etiquetaBase = (b) => (b.tipo === "diaria" ? formatoHora(b.hora) : b.metrico) || "—";
+
+function htmlBasicas(est, u, registros, soloLectura) {
+  const r = rangoDe(est);
+  const hoy = hoyISO();
+  const hecha = (b, f) => !!registros?.get(f)?.[b.id];
+  const toca = (b, f) => aplicaEn(b, f) && (!u.fechaAlta || f >= u.fechaAlta);
+  const casilla = (b, f) => soloLectura
+    ? `<span class="icono-estado ${hecha(b, f) ? "si" : ""}">${hecha(b, f) ? "✓" : ""}</span>`
+    : `<input type="checkbox" class="chk-base" data-base="${escapar(b.id)}" data-fecha="${f}" ${hecha(b, f) ? "checked" : ""} ${f > hoy ? "disabled" : ""}
+         aria-label="${escapar(b.titulo)}, ${formatoFecha(f)}" title="${f > hoy ? "Aún no llega este día" : formatoFecha(f)}">`;
+
+  const tabla = (tipo, cabeza, filas) => !filas.length ? "" : `
+    <div class="tabla-scroll"><table class="tabla tabla-base">
+      <thead><tr><th class="col-hora">${tipo === "diaria" ? "Hora" : "Métrico"}</th><th>Actividades ${tipo === "diaria" ? "diarias" : "semanales"}</th>${cabeza}</tr></thead>
+      <tbody>${filas.join("")}</tbody>
+    </table></div>`;
+  const fila = (b, celdas, clase = "") =>
+    `<tr class="${clase}"><td class="col-hora">${escapar(etiquetaBase(b))}</td><td class="tit-base">${escapar(b.titulo)}</td>${celdas}</tr>`;
+
+  return ["diaria", "semanal"].map((tipo) => {
+    const lista = basicas.filter((b) => b.tipo === tipo);
+    if (est.periodo === "dia") {
+      return tabla(tipo, `<th class="c">Hecha</th>`, lista.filter((b) => toca(b, r.ini))
+        .map((b) => fila(b, `<td class="c">${casilla(b, r.ini)}</td>`, hecha(b, r.ini) ? "hecha" : "")));
+    }
+    if (est.periodo === "semana") {
+      const [lunes] = rangoSemana(est.fecha);
+      const fechas = ORDEN_DIAS.map((_, i) => { const d = new Date(lunes); d.setDate(d.getDate() + i); return d; })
+        .filter((d) => LUN_VIE.includes(d.getDay()) || basicas.some((b) => toca(b, aISO(d))));
+      const cabeza = fechas.map((d) => `<th class="c ${aISO(d) === hoy ? "hoy" : ""}">${DIAS_C[d.getDay()]}<br>${d.getDate()}</th>`).join("");
+      return tabla(tipo, cabeza, lista.filter((b) => fechas.some((d) => toca(b, aISO(d))))
+        .map((b) => fila(b, fechas.map((d) => {
+          const f = aISO(d);
+          return toca(b, f) ? `<td class="c">${casilla(b, f)}</td>` : `<td class="no-aplica"></td>`;
+        }).join(""))));
+    }
+    // Mes / Todos: resumen por actividad
+    const inst = basePara(u, instanciasBase(r), registros);
+    return tabla(tipo, `<th class="c">Cumplidas</th><th>Avance</th>`, lista.map((b) => {
+      const suyas = inst.filter((i) => i.baseId === b.id);
+      if (!suyas.length) return "";
+      const n = suyas.filter((i) => i.completada).length;
+      const p = Math.round((n * 100) / suyas.length);
+      return fila(b, `<td class="c">${n}/${suyas.length}</td><td><div class="celda-cumpl"><div class="barra"><div style="width:${p}%;background:${colorPct(p)}"></div></div><strong>${p}%</strong></div></td>`);
+    }).filter(Boolean));
+  }).join("");
+}
+
+function pintarMisBasicas() {
+  const html = htmlBasicas(estMi, usuario, misRegistros, false);
+  $("base-lista").innerHTML = html;
+  $("base-vacio").hidden = !!html && !basicasError;
+  $("base-vacio").textContent = basicasError
+    ? "No se pudieron cargar las actividades básicas."
+    : "No hay actividades básicas en este periodo.";
+  $("base-nota").hidden = !html || !["mes", "todos"].includes(estMi.periodo);
+}
+
+// ---------- Administración (solo master) ----------
+async function cargarAdminBase() {
+  if (!esMaster()) return;
+  $("base-estado").textContent = "Cargando...";
+  await cargarBasicas();
+  renderAdminBase();
+}
+
+function renderAdminBase() {
+  const activas = basicasActivas();
+  $("btn-base-inicial").hidden = basicasError || basicas.length > 0;
+  $("btn-base-nueva").hidden = basicasError;
+  $("base-estado").textContent = basicasError
+    ? "No se pudieron cargar. Revisa que las reglas de Firestore permitan leer actividades_base y registro_base."
+    : activas.length ? "" : "Todavía no hay actividades básicas.";
+  $("tabla-base").hidden = !activas.length;
+  $("tabla-base").querySelector("tbody").innerHTML = activas.map((b) => {
+    const dias = vigenciaEn(b, hoyISO()).dias;
+    return `
+      <tr>
+        <td><span class="badge ${escapar(b.tipo)}">${escapar(b.tipo)}</span></td>
+        <td class="col-hora">${escapar(etiquetaBase(b))}</td>
+        <td class="tit-base">${escapar(b.titulo)}</td>
+        <td class="col-hora">${ORDEN_DIAS.filter((d) => dias.includes(d)).map((d) => DIAS_C[d]).join(", ")}</td>
+        <td class="acciones-base">
+          <button class="btn-sec btn-ver" data-editar="${escapar(b.id)}">Editar</button>
+          <button class="btn-borrar" data-quitar="${escapar(b.id)}" title="Quitar" aria-label="Quitar">✕</button>
+        </td>
+      </tr>`;
+  }).join("");
+}
+
+function ajustarFormBase() {
+  const diaria = $("b-tipo").value === "diaria";
+  $("b-hora-lbl").hidden = !diaria;
+  $("b-metrico-lbl").hidden = diaria;
+}
+const ponerDias = (dias) =>
+  document.querySelectorAll("#b-dias input").forEach((c) => { c.checked = dias.includes(Number(c.value)); });
+
+function abrirFormBase(id = null) {
+  const b = basicas.find((x) => x.id === id);
+  editandoBase = b ? b.id : null;
+  $("base-form-tit").textContent = b ? "Editar actividad básica" : "Nueva actividad básica";
+  $("b-titulo").value = b?.titulo || "";
+  $("b-tipo").value = b?.tipo || "diaria";
+  $("b-hora").value = b?.hora || "";
+  $("b-metrico").value = b?.metrico || "";
+  ponerDias(b ? vigenciaEn(b, hoyISO())?.dias || [] : LUN_VIE);
+  ajustarFormBase();
+  $("form-base").hidden = false;
+  $("form-base").scrollIntoView({ block: "nearest" });
+  $("b-titulo").focus();
+}
+function cerrarFormBase() { editandoBase = null; $("form-base").hidden = true; }
+
+function trasCambiarBasicas(msg) {
+  basicas = ordenarBasicas(basicas);
+  equipo = null;
+  renderAdminBase();
+  renderMi();
+  toast(msg);
+}
+
+async function guardarBase(e) {
+  e.preventDefault();
+  if (!esMaster()) return;
+  const titulo = $("b-titulo").value.trim();
+  const tipo = $("b-tipo").value;
+  const dias = [...document.querySelectorAll("#b-dias input:checked")].map((c) => Number(c.value));
+  if (!titulo) return;
+  if (!dias.length) { toast("Elige al menos un día"); return; }
+
+  const hoy = hoyISO();
+  const previa = basicas.find((b) => b.id === editandoBase);
+  const actual = previa && vigenciaEn(previa, hoy);
+  const mismosDias = actual && actual.dias.length === dias.length && dias.every((d) => actual.dias.includes(d));
+  const datos = {
+    titulo, tipo,
+    hora: tipo === "diaria" ? $("b-hora").value : "",
+    metrico: tipo === "semanal" ? $("b-metrico").value.trim() : "",
+    vigencias: mismosDias ? previa.vigencias : [...cerrarVigencias(previa?.vigencias, hoy), { desde: hoy, hasta: null, dias }]
+  };
+  const btn = $("btn-base-guardar");
+  btn.disabled = true;
+  try {
+    const extra = { actualizadoEn: serverTimestamp(), actualizadoPor: numDe(usuario) };
+    if (previa) {
+      await updateDoc(doc(db, COL.base, previa.id), { ...datos, ...extra });
+      Object.assign(previa, datos);
+    } else {
+      const ref = await addDoc(collection(db, COL.base), { ...datos, ...extra });
+      basicas.push({ id: ref.id, ...datos });
+    }
+    cerrarFormBase();
+    trasCambiarBasicas("Actividad básica guardada");
+  } catch (err) {
+    console.error(err);
+    toast("No se pudo guardar. Revisa las reglas de Firestore.");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function quitarBase(id) {
+  const b = basicas.find((x) => x.id === id);
+  if (!b || !esMaster()) return;
+  if (!confirm(`¿Quitar "${b.titulo}" a todos los usuarios?\n\nDeja de aparecer desde hoy. Lo registrado en días anteriores se conserva.`)) return;
+  const vigencias = cerrarVigencias(b.vigencias, hoyISO());
+  try {
+    await updateDoc(doc(db, COL.base, id), { vigencias, actualizadoEn: serverTimestamp(), actualizadoPor: numDe(usuario) });
+    b.vigencias = vigencias;
+    if (editandoBase === id) cerrarFormBase();
+    trasCambiarBasicas("Actividad básica quitada");
+  } catch (err) {
+    console.error(err);
+    toast("No se pudo quitar");
+  }
+}
+
+async function cargarListaInicial() {
+  if (!esMaster() || basicas.length) return;
+  if (!confirm(`Se crearán ${BASICAS_INICIALES.length} actividades básicas para todos los usuarios, a partir de hoy. ¿Continuar?`)) return;
+  const btn = $("btn-base-inicial");
+  btn.disabled = true;
+  try {
+    const hoy = hoyISO();
+    const batch = writeBatch(db);
+    const nuevas = BASICAS_INICIALES.map(([tipo, ref, titulo, dias = LUN_VIE], i) => ({
+      id: `inicial_${String(i + 1).padStart(2, "0")}`,
+      titulo, tipo,
+      hora: tipo === "diaria" ? ref : "",
+      metrico: tipo === "semanal" ? ref : "",
+      vigencias: [{ desde: hoy, hasta: null, dias }]
+    }));
+    nuevas.forEach(({ id, ...datos }) => batch.set(doc(db, COL.base, id),
+      { ...datos, actualizadoEn: serverTimestamp(), actualizadoPor: numDe(usuario) }));
+    await batch.commit();
+    basicas = nuevas;
+    trasCambiarBasicas("Lista inicial cargada");
+  } catch (err) {
+    console.error(err);
+    toast("No se pudo cargar. Revisa las reglas de Firestore.");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// =====================================================================
 //  ADMINISTRACIÓN
 // =====================================================================
 function cambiarSub(s) {
-  if (s === "roles" && !esMaster()) s = "equipo";
+  if (["roles", "basicas"].includes(s) && !esMaster()) s = "equipo";
   document.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("activo", b.dataset.sub === s));
   document.querySelectorAll(".sub").forEach((x) => x.classList.toggle("activa", x.id === `sub-${s}`));
   if (s === "equipo") cargarEquipo();
   if (s === "roles") cargarRoles();
+  if (s === "basicas") cargarAdminBase();
   if (s === "cargar") pintarTiposCarga();
 }
 
@@ -535,14 +900,15 @@ async function obtenerUsuarios(forzar = false) {
 
 // ---------- Desempeño del equipo ----------
 async function cargarEquipo(forzar = false) {
-  if (equipo && cacheUsuarios && !forzar) { renderEquipo(); return; }
+  if (equipo && cacheUsuarios && !forzar) { await actualizarEquipo(); return; }
   $("equipo-estado").textContent = "Cargando información del equipo...";
   $("tabla-equipo").querySelector("tbody").innerHTML = "";
   try {
     const [usuarios, actsSnap, evalsSnap] = await Promise.all([
       obtenerUsuarios(forzar),
       getDocs(collectionGroup(db, COL.actividades)),
-      getDocs(collection(db, COL.evals)).catch(() => ({ docs: [] }))
+      getDocs(collection(db, COL.evals)).catch(() => ({ docs: [] })),
+      cargarBasicas()
     ]);
     const acts = new Map();
     actsSnap.docs.forEach((d) => {
@@ -558,7 +924,7 @@ async function cargarEquipo(forzar = false) {
       if (!evals.has(k)) evals.set(k, []);
       evals.get(k).push(normalizarEval(data));
     });
-    equipo = { acts, evals };
+    equipo = { acts, evals, regs: new Map(), memo: null };
 
     // Áreas para el filtro
     const sel = $("adm-area");
@@ -568,25 +934,68 @@ async function cargarEquipo(forzar = false) {
       areas.map((a) => `<option value="${escapar(a)}">${escapar(a)}</option>`).join("");
     sel.value = areas.includes(actual) ? actual : "";
 
-    renderEquipo();
+    await actualizarEquipo();
   } catch (err) {
     console.error(err);
     $("equipo-estado").textContent = "No se pudo cargar la información. Revisa las reglas de Firestore (lectura de actividades con collectionGroup).";
   }
 }
 
-function filasEquipo() {
+// Lo que cada quien marcó en las básicas se lee solo para el periodo que se está viendo.
+const claveAdm = () => { const r = rangoDe(estAdm); return `${r.ini}|${r.fin}`; };
+
+async function actualizarEquipo() {
+  if (!equipo || !cacheUsuarios) { await cargarEquipo(); return; }
+  const eq = equipo;
+  const clave = claveAdm();
+  if (!eq.regs.has(clave)) {
+    $("equipo-estado").textContent = "Cargando información del equipo...";
+    const { ini, fin } = rangoDe(estAdm);
+    const col = collection(db, COL.registroBase);
+    try {
+      const s = await getDocs(ini ? query(col, where("fecha", ">=", ini), where("fecha", "<=", fin)) : col);
+      eq.regs.set(clave, leerRegistros(s.docs));
+    } catch (err) {
+      console.error(err);
+      if (eq === equipo && clave === claveAdm()) {
+        $("tabla-equipo").querySelector("tbody").innerHTML = "";
+        $("equipo-estado").textContent = "No se pudieron leer las actividades básicas del equipo. Revisa las reglas de Firestore (registro_base).";
+      }
+      return;
+    }
+  }
+  if (eq === equipo && clave === claveAdm()) renderEquipo();
+}
+
+// Cálculo por persona para el periodo actual (se guarda para que buscar y ordenar sea rápido)
+function datosPersona(u) {
   const r = rangoDe(estAdm);
+  const clave = `${claveAdm()}|${aISO(estAdm.fecha)}`;
+  if (equipo.memo?.clave !== clave) equipo.memo = { clave, inst: instanciasBase(r), porUsuario: new Map() };
+  const { inst, porUsuario } = equipo.memo;
+  if (!porUsuario.has(u.id)) {
+    const registros = equipo.regs.get(claveAdm()).get(u.id);
+    const propias = (equipo.acts.get(u.id) || []).filter((a) => enRango(a.fecha, r));
+    const acts = [...basePara(u, inst, registros), ...propias];
+    porUsuario.set(u.id, {
+      u, propias, registros,
+      c: cumplimiento(acts),
+      acts,
+      conRegistro: propias.length > 0 || acts.some((a) => a.completada),
+      s5: resumen5S(equipo.evals.get(numDe(u)) || [], estAdm.fecha)
+    });
+  }
+  return porUsuario.get(u.id);
+}
+
+function filasEquipo() {
   const texto = norm($("adm-buscar").value);
   const area = $("adm-area").value;
   const solo = $("adm-solo").checked;
-  const filas = cacheUsuarios.map((u) => {
-    const acts = (equipo.acts.get(u.id) || []).filter((a) => enRango(a.fecha, r));
-    return { u, acts, c: cumplimiento(acts), s5: resumen5S(equipo.evals.get(numDe(u)) || [], estAdm.fecha) };
-  }).filter((f) =>
+  const filas = cacheUsuarios.map(datosPersona).filter((f) =>
     (!texto || norm(f.u.nombre).includes(texto) || numDe(f.u).includes(texto)) &&
     (!area || f.u.area === area) &&
-    (!solo || f.acts.length > 0)
+    (!solo || f.conRegistro)
   );
 
   const orden = $("adm-orden").value;
@@ -602,14 +1011,14 @@ function filasEquipo() {
 }
 
 function renderEquipo() {
-  if (!equipo || !cacheUsuarios) return;
+  if (!equipo || !cacheUsuarios || !equipo.regs.has(claveAdm())) return;
   const filas = filasEquipo();
 
   // KPIs
   const conActs = filas.filter((f) => f.c.total > 0);
   const prom = (arr) => (arr.length ? arr.reduce((s, x) => s + x, 0) / arr.length : null);
   $("k-personas").textContent = filas.length;
-  $("k-activos").textContent = conActs.length;
+  $("k-activos").textContent = filas.filter((f) => f.conRegistro).length;
   $("k-cumpl").textContent = textoPct(prom(conActs.map((f) => f.c.pct)));
   $("k-5s").textContent = textoPct(prom(filas.map((f) => f.s5.mensual).filter((x) => x !== null)));
 
@@ -638,17 +1047,18 @@ function renderEquipo() {
 
   $("equipo-estado").textContent = filas.length === 0
     ? "No hay personas que coincidan con el filtro."
+    : basicasError ? "Ojo: no se pudieron cargar las actividades básicas; el cumplimiento solo incluye las propias. Revisa las reglas de Firestore (actividades_base)."
     : filas.length > LIMITE ? `Mostrando ${LIMITE} de ${filas.length}. Usa el buscador o el filtro de área para acotar.` : "";
 }
 
 // ---------- Detalle de una persona ----------
 function abrirModal(uid) {
   const u = cacheUsuarios.find((x) => x.id === uid);
-  if (!u) return;
+  if (!u || !equipo?.regs.has(claveAdm())) return;
   const r = rangoDe(estAdm);
-  const lista = ordenar((equipo.acts.get(uid) || []).filter((a) => enRango(a.fecha, r)));
-  const c = cumplimiento(lista);
-  const s5 = resumen5S(equipo.evals.get(numDe(u)) || [], estAdm.fecha);
+  const { propias, acts, registros, c, s5 } = datosPersona(u);
+  const lista = ordenar(propias);
+  const htmlBase = htmlBasicas(estAdm, u, registros, true);
   const pct = c.pct ?? 0;
 
   $("m-nombre").textContent = u.nombre || "Sin nombre";
@@ -669,8 +1079,9 @@ function abrirModal(uid) {
     </div>
     ${c.aviso ? `<p class="aviso">${escapar(c.aviso)}</p>` : ""}
     <h4>Por tipo</h4>
-    ${htmlPorTipo(lista)}
-    <h4>Actividades</h4>
+    ${htmlPorTipo(acts)}
+    ${htmlBase ? `<h4>Actividades básicas</h4>${htmlBase}` : ""}
+    <h4>Actividades propias</h4>
     <ul class="lista">
       ${lista.map((a) => `
         <li class="item solo-lectura ${a.completada ? "hecha" : ""}">
@@ -682,7 +1093,7 @@ function abrirModal(uid) {
           <span class="peso-efectivo">${redondear(c.pesos.get(a.id) ?? 0)}%</span>
         </li>`).join("")}
     </ul>
-    ${lista.length ? "" : `<p class="muted vacio">Sin actividades en este periodo.</p>`}
+    ${lista.length ? "" : `<p class="muted vacio">Sin actividades propias en este periodo.</p>`}
   `;
   $("modal").hidden = false;
 }
@@ -828,7 +1239,7 @@ function procesarFila(tipo, f, idsExistentes) {
     if (!nombre) return { error: "Falta nombre" };
     const datos = { numeroEmpleado: num, control: num, nombre, actualizadoEn: serverTimestamp() };
     if (f.area !== undefined) datos.area = String(f.area).trim();
-    if (!existe) { datos.rol = "usuario"; datos.puntosActuales = 0; datos.puntosAcumulados = 0; }
+    if (!existe) { datos.fechaAlta = hoyISO(); datos.rol = "usuario"; datos.puntosActuales = 0; datos.puntosAcumulados = 0; }
     return { ruta: [COL.usuarios, num], datos, vista: [num, nombre, datos.area ?? ""], nota: existe ? "Actualiza" : "Nuevo" };
   }
 
@@ -1044,11 +1455,15 @@ $("lista").addEventListener("click", (e) => {
   if (e.target.classList.contains("btn-borrar")) eliminar(e.target.closest(".item").dataset.id);
 });
 
+$("base-lista").addEventListener("change", (e) => {
+  if (e.target.classList.contains("chk-base")) marcarBase(e.target.dataset.base, e.target.dataset.fecha, e.target.checked);
+});
+
 // Admin: navegación
 document.querySelectorAll(".subtab").forEach((b) => b.addEventListener("click", () => cambiarSub(b.dataset.sub)));
 
 // Admin: equipo
-enlazarPeriodo($("ctrl-adm"), estAdm, renderEquipo);
+enlazarPeriodo($("ctrl-adm"), estAdm, actualizarEquipo);
 ["adm-buscar"].forEach((id) => $(id).addEventListener("input", renderEquipo));
 ["adm-area", "adm-orden", "adm-solo"].forEach((id) => $(id).addEventListener("change", renderEquipo));
 $("adm-recargar").addEventListener("click", () => cargarEquipo(true));
@@ -1071,6 +1486,18 @@ $("carga-tipos").addEventListener("click", (e) => {
 $("btn-plantilla").addEventListener("click", descargarPlantilla);
 $("carga-archivo").addEventListener("change", (e) => { const f = e.target.files[0]; if (f) leerArchivo(f); });
 $("btn-subir").addEventListener("click", subirCarga);
+
+// Admin: actividades básicas
+$("btn-base-inicial").addEventListener("click", cargarListaInicial);
+$("btn-base-nueva").addEventListener("click", () => abrirFormBase());
+$("btn-base-cancelar").addEventListener("click", cerrarFormBase);
+$("form-base").addEventListener("submit", guardarBase);
+$("b-tipo").addEventListener("change", ajustarFormBase);
+$("tabla-base").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b?.dataset.editar) abrirFormBase(b.dataset.editar);
+  else if (b?.dataset.quitar) quitarBase(b.dataset.quitar);
+});
 
 // Admin: roles
 $("rol-buscar").addEventListener("input", renderRoles);
